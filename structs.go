@@ -246,11 +246,15 @@ type setMaxChildren struct {
 }
 
 type setSaslRequest struct {
-	Token string
+	// Token must be []byte, not string: Jute prefixes byte arrays with a
+	// signed length and the server may send a null token (length -1), which
+	// the string decoder cannot represent.
+	Token []byte
 }
 
 type setSaslResponse struct {
-	Token string
+	// See setSaslRequest: a null token (length -1) decodes to a nil []byte.
+	Token []byte
 }
 
 type setWatchesRequest struct {
@@ -620,6 +624,8 @@ func requestStructForOp(op int32) interface{} {
 		return &SetDataRequest{}
 	case opSetWatches:
 		return &setWatchesRequest{}
+	case opSasl:
+		return &getSaslRequest{}
 	case opSync:
 		return &syncRequest{}
 	case opSetAuth:
