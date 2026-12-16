@@ -76,19 +76,21 @@ type Conn struct {
 	sessionTimeoutMs int32 // session timeout in milliseconds
 	passwd           []byte
 
-	dialer         Dialer
-	hostProvider   HostProvider
-	serverMu       sync.Mutex // protects server
-	server         string     // remember the address/port of the current server
-	conn           net.Conn
-	eventChan      chan Event
-	eventCallback  EventCallback // may be nil
-	shouldQuit     chan struct{}
-	shouldQuitOnce sync.Once
-	pingInterval   time.Duration
-	recvTimeout    time.Duration
-	connectTimeout time.Duration
-	maxBufferSize  int
+	dialer            Dialer
+	saslClientFactory SASLClientFactory // may be nil: no SASL authentication
+	saslTerminalCh    chan struct{}     // closed when SASL was rejected; wakes parked senders
+	hostProvider      HostProvider
+	serverMu          sync.Mutex // protects server
+	server            string     // remember the address/port of the current server
+	conn              net.Conn
+	eventChan         chan Event
+	eventCallback     EventCallback // may be nil
+	shouldQuit        chan struct{}
+	shouldQuitOnce    sync.Once
+	pingInterval      time.Duration
+	recvTimeout       time.Duration
+	connectTimeout    time.Duration
+	maxBufferSize     int
 
 	creds   []authCreds
 	credsMu sync.Mutex // protects server
@@ -196,6 +198,7 @@ func Connect(servers []string, sessionTimeout time.Duration, options ...connOpti
 		state:          StateDisconnected,
 		eventChan:      ec,
 		shouldQuit:     make(chan struct{}),
+		saslTerminalCh: make(chan struct{}),
 		connectTimeout: 1 * time.Second,
 		sendChan:       make(chan *request, sendChanSize),
 		requests:       make(map[int32]*request),
@@ -271,10 +274,12 @@ func WithEventCallback(cb EventCallback) connOption {
 }
 
 // WithMaxBufferSize sets the maximum buffer size used to read and decode
-// packets received from the Zookeeper server. The standard Zookeeper client for
-// Java defaults to a limit of 1mb. For backwards compatibility, this Go client
-// defaults to unbounded unless overridden via this option. A value that is zero
-// or negative indicates that no limit is enforced.
+// packets received from the Zookeeper server, including SASL authentication
+// responses. The standard Zookeeper client for Java defaults to a limit of
+// 1mb. For backwards compatibility, this Go client defaults to unbounded for
+// ordinary packets unless overridden via this option; SASL responses default
+// to 1 MiB. A zero or negative value disables the limit for ordinary packets
+// and selects the 1 MiB default for SASL responses.
 //
 // This is meant to prevent resource exhaustion in the face of potentially
 // malicious data in ZK. It should generally match the server setting (which
@@ -316,8 +321,18 @@ func (c *Conn) Close() {
 	c.shouldQuitOnce.Do(func() {
 		close(c.shouldQuit)
 
+		// After a terminal SASL decision the send loop never starts, so a
+		// queued opClose would never be answered — skip the wait.
+		if c.isSaslTerminal() {
+			return
+		}
+
+		// Race window: the terminal decision closes this channel while the
+		// socket close and queue drain proceed in loop; wake on it whether
+		// or not the queued opClose gets an explicit answer.
 		select {
 		case <-c.queueRequest(opClose, &closeRequest{}, &closeResponse{}, nil):
+		case <-c.saslTerminalCh:
 		case <-time.After(time.Second):
 		}
 	})
@@ -407,6 +422,11 @@ func (c *Conn) sendRequest(
 	<-chan response,
 	error,
 ) {
+	// After a terminal SASL rejection nothing will ever read the send loop's
+	// input again; fail new operations immediately instead of parking them.
+	if c.isSaslTerminal() {
+		return nil, ErrAuthFailed
+	}
 	rq := &request{
 		xid:        c.nextXid(),
 		opcode:     opcode,
@@ -439,6 +459,56 @@ func (c *Conn) loop(ctx context.Context) {
 			c.logger.Printf("authentication failed: %s", err)
 			c.conn.Close()
 		case err == nil:
+			if c.saslClientFactory != nil {
+				// SASL runs after the session handshake and before the send
+				// and recv loops take over the connection (same window as
+				// authenticate()). Only a server REJECTION (or a mechanism's
+				// permanent failure, both surfaced as ErrAuthFailed) is
+				// terminal, like the Java client's AuthFailed: no reconnect
+				// attempts, and new operations fail fast. Transport errors
+				// (EOF, timeouts, an unreachable KDC marked temporary by the
+				// mechanism) fall through to the regular reconnect loop by
+				// leaving err set for the loop tail.
+				if err = c.authenticateSasl(); err != nil {
+					if errors.Is(err, ErrAuthFailed) {
+						// A Close racing the exchange wins: finish as a closed
+						// connection instead of publishing terminal auth
+						// failure after the fact.
+						select {
+						case <-c.shouldQuit:
+							c.conn.Close()
+							c.setState(StateDisconnected)
+							return
+						default:
+						}
+						c.logger.Printf("sasl authentication failed: %v", err)
+						close(c.saslTerminalCh)
+						c.conn.Close()
+						c.setState(StateAuthFailed)
+						c.flushUnsentRequests(ErrAuthFailed)
+						c.flushRequests(ErrAuthFailed)
+						c.invalidateWatches(ErrAuthFailed)
+						return
+					}
+					c.logger.Printf("sasl authentication not completed: %v", err)
+					c.conn.Close()
+					err = ErrConnectionClosed
+				} else {
+					// A late success (the exchange outlived a Close()) must
+					// not publish readiness.
+					select {
+					case <-c.shouldQuit:
+						c.conn.Close()
+						c.setState(StateDisconnected)
+						return
+					default:
+					}
+					c.setState(StateHasSession)
+				}
+			}
+			if err != nil {
+				break
+			}
 			if c.logInfo {
 				c.logger.Printf("authenticated: id=%d, timeout=%d", c.SessionID(), c.sessionTimeoutMs)
 			}
@@ -713,7 +783,12 @@ func (c *Conn) authenticate() error {
 	atomic.StoreInt64(&c.sessionID, r.SessionID)
 	c.setTimeouts(r.TimeOut)
 	c.passwd = r.Passwd
-	c.setState(StateHasSession)
+	// With SASL the session is not usable until the SASL exchange finished:
+	// hold back StateHasSession (the "ready" signal consumers wait for) and
+	// publish it from loop() after authenticateSasl succeeded.
+	if c.saslClientFactory == nil {
+		c.setState(StateHasSession)
+	}
 
 	return nil
 }
@@ -790,6 +865,22 @@ func (c *Conn) sendLoop() error {
 	}
 }
 
+func (c *Conn) handleWatcherEvent(record []byte) error {
+	res := &watcherEvent{}
+	if _, err := decodePacket(record, res); err != nil {
+		return err
+	}
+	ev := Event{
+		Type:  res.Type,
+		State: res.State,
+		Path:  res.Path,
+		Err:   nil,
+	}
+	c.sendEvent(ev)
+	c.notifyWatches(ev)
+	return nil
+}
+
 func (c *Conn) recvLoop(conn net.Conn) error {
 	sz := bufferSize
 	if c.maxBufferSize > 0 && sz > c.maxBufferSize {
@@ -827,19 +918,9 @@ func (c *Conn) recvLoop(conn net.Conn) error {
 		}
 
 		if res.Xid == -1 {
-			res := &watcherEvent{}
-			_, err = decodePacket(buf[16:blen], res)
-			if err != nil {
+			if err := c.handleWatcherEvent(buf[16:blen]); err != nil {
 				return err
 			}
-			ev := Event{
-				Type:  res.Type,
-				State: res.State,
-				Path:  res.Path,
-				Err:   nil,
-			}
-			c.sendEvent(ev)
-			c.notifyWatches(ev)
 		} else if res.Xid == -2 {
 			// Ping response. Ignore.
 		} else if res.Xid < 0 {
@@ -876,6 +957,19 @@ func (c *Conn) recvLoop(conn net.Conn) error {
 	}
 }
 
+// isSaslTerminal reports whether the connection was terminally rejected
+// during SASL authentication. The closed saslTerminalCh is the single
+// source of truth: a closed channel is a permanent flag and, at the same
+// time, wakes senders parked in selects.
+func (c *Conn) isSaslTerminal() bool {
+	select {
+	case <-c.saslTerminalCh:
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *Conn) nextXid() int32 {
 	return int32(atomic.AddUint32(&c.xid, 1) & 0x7fffffff)
 }
@@ -891,6 +985,15 @@ func (c *Conn) addWatcher(path string, watchType watchType) <-chan Event {
 }
 
 func (c *Conn) queueRequest(opcode int32, req interface{}, res interface{}, recvFunc func(*request, *responseHeader, error)) <-chan response {
+	// After a terminal SASL rejection nothing will ever read the send loop's
+	// input again; fail new operations immediately instead of parking them.
+	// opClose keeps its always-attempt semantics (its caller bounds the
+	// wait) so Close() is never blocked by this.
+	if opcode != opClose && c.isSaslTerminal() {
+		rejected := make(chan response, 1)
+		rejected <- response{-1, ErrAuthFailed}
+		return rejected
+	}
 	rq := &request{
 		xid:        c.nextXid(),
 		opcode:     opcode,
@@ -905,6 +1008,10 @@ func (c *Conn) queueRequest(opcode int32, req interface{}, res interface{}, recv
 		// always attempt to send close ops.
 		select {
 		case c.sendChan <- rq:
+		case <-c.saslTerminalCh:
+			// Terminal rejection while the opClose was parked: fail it —
+			// Close's waiting select watches this channel too.
+			rq.recvChan <- response{-1, ErrAuthFailed}
 		case <-time.After(c.connectTimeout * 2):
 			c.logger.Printf("gave up trying to send opClose to server")
 			rq.recvChan <- response{-1, ErrConnectionClosed}
@@ -915,12 +1022,26 @@ func (c *Conn) queueRequest(opcode int32, req interface{}, res interface{}, recv
 		select {
 		case <-c.shouldQuit:
 			rq.recvChan <- response{-1, ErrConnectionClosed}
+		case <-c.saslTerminalCh:
+			// A terminal SASL rejection raced with this enqueue (the flag
+			// check above passed before it was set). Fail the caller: after
+			// the drain no send loop will ever service this request.
+			rq.recvChan <- response{-1, ErrAuthFailed}
 		case c.sendChan <- rq:
+			// A terminal SASL rejection may have raced with the initial check
+			// and already drained the send queue. No send loop will service a
+			// request enqueued after that drain, so fail it explicitly.
+			if c.isSaslTerminal() {
+				rq.recvChan <- response{-1, ErrAuthFailed}
+				return rq.recvChan
+			}
 			// check for a tie
 			select {
 			case <-c.shouldQuit:
 				// maybe the caller gets this, maybe not- we tried.
 				rq.recvChan <- response{-1, ErrConnectionClosed}
+			case <-c.saslTerminalCh:
+				rq.recvChan <- response{-1, ErrAuthFailed}
 			default:
 			}
 		}

@@ -32,6 +32,7 @@ const (
 	opClose           = -11
 	opSetAuth         = 100
 	opSetWatches      = 101
+	opSasl            = 102
 	opError           = -1
 	// Not in protocol, used internally
 	opWatcherEvent = -2
@@ -137,13 +138,14 @@ var (
 		errNotEmpty:                ErrNotEmpty,
 		errSessionExpired:          ErrSessionExpired,
 		// errInvalidCallback:         ErrInvalidCallback,
-		errInvalidAcl:        ErrInvalidACL,
-		errAuthFailed:        ErrAuthFailed,
-		errClosing:           ErrClosing,
-		errNothing:           ErrNothing,
-		errSessionMoved:      ErrSessionMoved,
-		errZReconfigDisabled: ErrReconfigDisabled,
-		errBadArguments:      ErrBadArguments,
+		errInvalidAcl:                    ErrInvalidACL,
+		errAuthFailed:                    ErrAuthFailed,
+		errClosing:                       ErrClosing,
+		errNothing:                       ErrNothing,
+		errSessionMoved:                  ErrSessionMoved,
+		errSessionClosedRequiresSaslAuth: ErrAuthFailed,
+		errZReconfigDisabled:             ErrReconfigDisabled,
+		errBadArguments:                  ErrBadArguments,
 	}
 )
 
@@ -181,6 +183,10 @@ const (
 	errClosing                 ErrCode = -116
 	errNothing                 ErrCode = -117
 	errSessionMoved            ErrCode = -118
+	// Sent when the server is configured with sessionRequireClientSASLAuth
+	// and drops a session that did not authenticate via SASL. Treated the
+	// same as errAuthFailed by SASL-aware callers.
+	errSessionClosedRequiresSaslAuth ErrCode = -124
 	// Attempts to perform a reconfiguration operation when reconfiguration feature is disabled
 	errZReconfigDisabled ErrCode = -123
 )
@@ -219,6 +225,7 @@ var (
 		opClose:           "close",
 		opSetAuth:         "setAuth",
 		opSetWatches:      "setWatches",
+		opSasl:            "sasl",
 
 		opWatcherEvent: "watcherEvent",
 	}
